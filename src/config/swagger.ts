@@ -34,6 +34,10 @@ const options: swaggerJSDoc.Options = {
         name: 'Files',
         description: 'Upload i pobieranie plików (CSV, PBP, saves)',
       },
+      {
+        name: 'MDB',
+        description: 'Ekstrakcja i import plików MDB',
+      },
     ],
     servers: [
       {

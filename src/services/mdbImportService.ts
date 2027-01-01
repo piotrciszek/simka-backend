@@ -1,10 +1,30 @@
 import fs from 'fs/promises';
 import path from 'path';
+import type { RowDataPacket } from 'mysql2';
 import type { PoolConnection } from 'mysql2/promise';
 import pool from '../config/db';
-import { EXTRACTION_JSON_FILENAME } from './mdbExtractionService';
+import {
+  isRecord,
+  isUnsignedSmallInt,
+  MdbInvalidDataError,
+  readSeasonInfo,
+  type MdbSeasonInfo,
+} from './mdbData';
+import {
+  backupExtraction,
+  EXTRACTION_JSON_FILENAME,
+  readExtractionMeta,
+  type ExtractionMeta,
+} from './mdbExtractionService';
+import {
+  findLastSuccessfulImport,
+  insertImport,
+  requiresOverwriteConfirmation,
+  setBackupDirectory,
+  type MdbImportRecord,
+} from './mdbImportHistoryService';
 
-// Whitelisty kolumn z MDB, które importujemy (TEAM_COLUMNS → mdb_teams, SCHEDULE_COLUMNS → mdb_schedule).
+// Whitelisty kolumn z MDB, które importujemy (Team → mdb_teams, Schedule → tabele terminarzy).
 // Nazwy kolumn wstawiamy do SQL przez interpolację (placeholdery `?` działają tylko dla wartości),
 // więc muszą pochodzić z kodu, a nie z JSON-a — inaczej byłby to SQL injection przez nazwę kolumny.
 const TEAM_COLUMNS = [
@@ -104,8 +124,8 @@ const TEAM_COLUMNS = [
   'PG3',
 ] as const;
 
-// Day, Home, Away nie ma na liście — Day jest częścią klucza, a Home/Away (nazwy drużyn)
-// zamieniamy przy imporcie na home_team_id / away_team_id
+// Day, Home, Away nie ma na liście — Day jest częścią klucza, a Home/Away trafiają do klucza
+// ligi jako home_team_id / away_team_id lub do tabeli pokazowej jako nazwy uczestników.
 const SCHEDULE_COLUMNS = [
   'HomeScore',
   'AwayScore',
@@ -136,19 +156,66 @@ const SCHEDULE_COLUMNS = [
   'AwayOT',
 ] as const;
 
+type ExhibitionEventType = 'all_star';
+
+function getMatchupKey(home: string, away: string): string {
+  return JSON.stringify([home.trim().toLowerCase(), away.trim().toLowerCase()].sort());
+}
+
+// Jawna lista par All-Star; inne nazwy spoza Team nadal przerywają import.
+const EXHIBITION_EVENT_BY_MATCHUP = new Map<string, ExhibitionEventType>([
+  [getMatchupKey('Rookies', 'Sophomores'), 'all_star'],
+  [getMatchupKey('East', 'West'), 'all_star'],
+]);
+
+function getExhibitionEventType(home: unknown, away: unknown): ExhibitionEventType | undefined {
+  if (typeof home !== 'string' || typeof away !== 'string') {
+    return undefined;
+  }
+
+  return EXHIBITION_EVENT_BY_MATCHUP.get(getMatchupKey(home, away));
+}
+
 type SqlValue = string | number | boolean | null;
 
-interface MdbImportResult {
-  season: number;
+interface MdbImportOptions {
+  userId: number | null;
+  // true = użytkownik potwierdził nadpisanie danych plikiem, który nie jest nowszy
+  confirmOverwrite: boolean;
+}
+
+export interface MdbImportResult extends MdbSeasonInfo {
+  // Dzień ostatniego rozegranego meczu (null, gdy żaden) — to nie to samo co seasonDay
+  lastPlayedDay: number | null;
   teams: number;
   games: number;
+  exhibitionGames: number;
+  backupDirectory: string | null;
 }
 
 export class MdbExtractionNotFoundError extends Error {}
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+export class MdbImportInProgressError extends Error {}
+
+export class MdbImportConfirmationRequiredError extends Error {
+  constructor(
+    readonly file: MdbSeasonInfo,
+    readonly lastImport: MdbSeasonInfo,
+  ) {
+    super(
+      `Plik (sezon ${file.season}, dzień ${file.seasonDay}) nie jest nowszy niż ostatni import ` +
+        `(sezon ${lastImport.season}, dzień ${lastImport.seasonDay}). Potwierdź nadpisanie danych.`,
+    );
+  }
 }
+
+// Blokady GET_LOCK są wspólne dla całego serwera MySQL (na hostingu współdzielonym także dla
+// obcych baz), dlatego w nazwie jest nazwa naszej bazy. Nazwa może mieć najwyżej 64 znaki
+const LOCK_NAME_SQL = "LEFT(CONCAT('mdb_import.', DATABASE()), 64)";
+
+// Kody MySQL oznaczające "wartość z pliku nie pasuje do kolumny": NULL w NOT NULL,
+// poza zakresem, obcięta, zły format, za długa. Pozostałe błędy to awaria bazy (500)
+const MYSQL_DATA_ERRNOS = new Set([1048, 1264, 1265, 1292, 1366, 1406]);
 
 function isDatabaseValue(value: unknown): value is SqlValue {
   return (
@@ -157,10 +224,6 @@ function isDatabaseValue(value: unknown): value is SqlValue {
     typeof value === 'boolean' ||
     (typeof value === 'number' && Number.isFinite(value))
   );
-}
-
-function isUnsignedSmallInt(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 65535;
 }
 
 // Wyciąga z rekordu wartości kolumn z whitelisty — brak kolumny albo zły typ przerywa import
@@ -172,23 +235,28 @@ function pickColumns(
   return columns.map(column => {
     const value = record[column];
     if (!Object.prototype.hasOwnProperty.call(record, column) || !isDatabaseValue(value)) {
-      throw new Error(`${label} ma brakującą lub nieprawidłową wartość w polu ${column}.`);
+      throw new MdbInvalidDataError(
+        `${label} ma brakującą lub nieprawidłową wartość w polu ${column}.`,
+      );
     }
     return value;
   });
 }
 
-// Czyta JSON eksportu i sprawdza SeasonInfo (wspólne dla wszystkich importowanych tabel)
-async function readExtraction(
+// Czyta surowy JSON eksportu i metadane. Parsowanie jest osobno (parseExtraction), żeby
+// uszkodzony plik trafił do historii jako nieudany import, a brak eksportu (404) — nie
+async function readExtractionFiles(
   dbDirectory: string,
   extractionId: string,
-): Promise<{ season: number; data: Record<string, unknown> }> {
+): Promise<{ fileContent: string; meta: ExtractionMeta }> {
   // extractionId jest zwalidowany w route jako UUID, więc nie zawiera "../" — bezpieczny w ścieżce
   const jsonPath = path.join(dbDirectory, 'extracted', extractionId, EXTRACTION_JSON_FILENAME);
 
-  let fileContent: string;
   try {
-    fileContent = await fs.readFile(jsonPath, 'utf8');
+    return {
+      fileContent: await fs.readFile(jsonPath, 'utf8'),
+      meta: await readExtractionMeta(dbDirectory, extractionId),
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new MdbExtractionNotFoundError(
@@ -197,30 +265,40 @@ async function readExtraction(
     }
     throw error;
   }
+}
 
+function parseExtraction(fileContent: string): Record<string, unknown> {
   let data: unknown;
   try {
     data = JSON.parse(fileContent);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'nieznany błąd';
-    throw new Error(`Nie udało się odczytać JSON eksportu MDB: ${message}`);
+    throw new MdbInvalidDataError(`Nie udało się odczytać JSON eksportu MDB: ${message}`);
   }
 
   if (!isRecord(data)) {
-    throw new Error('JSON eksportu MDB ma nieprawidłowy format.');
+    throw new MdbInvalidDataError('JSON eksportu MDB ma nieprawidłowy format.');
   }
 
-  const seasonInfo = data.SeasonInfo;
-  if (!Array.isArray(seasonInfo) || seasonInfo.length !== 1 || !isRecord(seasonInfo[0])) {
-    throw new Error('JSON musi zawierać dokładnie jeden rekord SeasonInfo.');
+  return data;
+}
+
+// Ostatni rozegrany mecz ligowy: BoxName <> 'N/A' (ta sama reguła co w standingsService)
+function findLastPlayedDay(schedule: unknown): number | null {
+  if (!Array.isArray(schedule)) {
+    return null;
   }
 
-  const season = seasonInfo[0].Season;
-  if (!isUnsignedSmallInt(season)) {
-    throw new Error('SeasonInfo.Season musi być liczbą całkowitą z zakresu 0–65535.');
-  }
-
-  return { season, data };
+  return schedule.reduce<number | null>((lastDay, game) => {
+    if (!isRecord(game) || !isUnsignedSmallInt(game.Day)) {
+      return lastDay;
+    }
+    if (getExhibitionEventType(game.Home, game.Away) !== undefined) {
+      return lastDay;
+    }
+    const played = typeof game.BoxName === 'string' && game.BoxName !== 'N/A';
+    return played && (lastDay === null || game.Day > lastDay) ? game.Day : lastDay;
+  }, null);
 }
 
 // Wiersze do mdb_teams + mapa nazwa → ID (Schedule zapisuje drużyny nazwą, np. "Timberwolves")
@@ -229,7 +307,7 @@ function buildTeamRows(
   season: number,
 ): { rows: SqlValue[][]; teamIdByName: Map<string, number> } {
   if (!Array.isArray(teams) || teams.length === 0) {
-    throw new Error('JSON musi zawierać co najmniej jeden rekord Team.');
+    throw new MdbInvalidDataError('JSON musi zawierać co najmniej jeden rekord Team.');
   }
 
   const teamIdByName = new Map<string, number>();
@@ -237,17 +315,17 @@ function buildTeamRows(
   const rows = teams.map((team, index) => {
     const label = `Rekord Team o indeksie ${index}`;
     if (!isRecord(team) || !isUnsignedSmallInt(team.ID)) {
-      throw new Error(`${label} nie zawiera prawidłowego ID.`);
+      throw new MdbInvalidDataError(`${label} nie zawiera prawidłowego ID.`);
     }
     // Bez tej kontroli ON DUPLICATE KEY po cichu nadpisałby jedną drużynę drugą
     if (ids.has(team.ID)) {
-      throw new Error(`W JSON powtórzono Team.ID=${team.ID}. Import przerwany.`);
+      throw new MdbInvalidDataError(`W JSON powtórzono Team.ID=${team.ID}. Import przerwany.`);
     }
     ids.add(team.ID);
 
     // Nazwa musi być unikalna, inaczej mecze z Schedule trafiłyby do złej drużyny
     if (typeof team.Name !== 'string' || teamIdByName.has(team.Name)) {
-      throw new Error(`${label} ma pustą lub powtórzoną nazwę (Name).`);
+      throw new MdbInvalidDataError(`${label} ma pustą lub powtórzoną nazwę (Name).`);
     }
     teamIdByName.set(team.Name, team.ID);
 
@@ -261,35 +339,49 @@ function buildScheduleRows(
   schedule: unknown,
   season: number,
   teamIdByName: Map<string, number>,
-): SqlValue[][] {
+): { leagueRows: SqlValue[][]; exhibitionRows: SqlValue[][] } {
   // Pusta lista jest OK (np. przed wygenerowaniem terminarza) — brak tabeli już nie
   if (!Array.isArray(schedule)) {
-    throw new Error('JSON musi zawierać tabelę Schedule.');
+    throw new MdbInvalidDataError('JSON musi zawierać tabelę Schedule.');
   }
 
-  return schedule.map((game, index) => {
+  const leagueRows: SqlValue[][] = [];
+  const exhibitionRows: SqlValue[][] = [];
+
+  schedule.forEach((game, index) => {
     const label = `Rekord Schedule o indeksie ${index}`;
     if (!isRecord(game) || !isUnsignedSmallInt(game.Day)) {
-      throw new Error(`${label} nie zawiera prawidłowego pola Day.`);
+      throw new MdbInvalidDataError(`${label} nie zawiera prawidłowego pola Day.`);
+    }
+
+    const scheduleValues = pickColumns(game, SCHEDULE_COLUMNS, label);
+    if (typeof game.Home === 'string' && typeof game.Away === 'string') {
+      const eventType = getExhibitionEventType(game.Home, game.Away);
+      if (eventType !== undefined) {
+        exhibitionRows.push([season, game.Day, eventType, game.Home, game.Away, ...scheduleValues]);
+        return;
+      }
     }
 
     const homeId = typeof game.Home === 'string' ? teamIdByName.get(game.Home) : undefined;
     const awayId = typeof game.Away === 'string' ? teamIdByName.get(game.Away) : undefined;
     if (homeId === undefined || awayId === undefined) {
-      throw new Error(
+      throw new MdbInvalidDataError(
         `${label} ma drużynę spoza tabeli Team (Home="${game.Home}", Away="${game.Away}").`,
       );
     }
 
-    return [season, game.Day, homeId, awayId, ...pickColumns(game, SCHEDULE_COLUMNS, label)];
+    leagueRows.push([season, game.Day, homeId, awayId, ...scheduleValues]);
   });
+
+  return { leagueRows, exhibitionRows };
 }
 
 // Wspólny upsert: klucz (keyColumns) identyfikuje wiersz, pozostałe kolumny są aktualizowane.
 // table i nazwy kolumn pochodzą wyłącznie ze stałych w tym pliku (whitelist).
 async function upsertRows(
   connection: PoolConnection,
-  table: 'mdb_teams' | 'mdb_schedule',
+  table: 'mdb_teams' | 'mdb_schedule' | 'mdb_exhibition_schedule',
   keyColumns: readonly string[],
   valueColumns: readonly string[],
   rows: SqlValue[][],
@@ -307,49 +399,210 @@ async function upsertRows(
 
   // Jedno zapytanie na tabelę: Schedule to ~1189 wierszy × 31 kolumn ≈ 37 tys. placeholderów,
   // poniżej limitu MySQL (65 535)
-  await connection.execute(
-    `INSERT INTO \`${table}\` (${quotedColumns})
-     VALUES ${rows.map(() => rowPlaceholders).join(', ')} AS incoming
-     ON DUPLICATE KEY UPDATE ${updates}`,
-    rows.flat(),
+  try {
+    await connection.execute(
+      `INSERT INTO \`${table}\` (${quotedColumns})
+       VALUES ${rows.map(() => rowPlaceholders).join(', ')} AS incoming
+       ON DUPLICATE KEY UPDATE ${updates}`,
+      rows.flat(),
+    );
+  } catch (error) {
+    // Mapujemy tylko błędy z zapisu danych z pliku — ten sam kod przy zapisie historii
+    // oznaczałby błąd po naszej stronie, nie w pliku
+    const { errno, message } = error as { errno?: number; message?: string };
+    if (errno !== undefined && MYSQL_DATA_ERRNOS.has(errno)) {
+      throw new MdbInvalidDataError(`Nieprawidłowe dane dla tabeli ${table}: ${message}`);
+    }
+    throw error;
+  }
+}
+
+async function tryAcquireImportLock(connection: PoolConnection): Promise<boolean> {
+  // Timeout 0 — nie czekamy w kolejce, od razu odpowiadamy 409
+  const [rows] = await connection.query<RowDataPacket[]>(
+    `SELECT GET_LOCK(${LOCK_NAME_SQL}, 0) AS acquired`,
   );
+  return Number(rows[0]?.acquired) === 1;
+}
+
+// Pula nie zamyka połączeń, więc blokada nie zniknęłaby sama po release()
+async function releaseImportLock(connection: PoolConnection): Promise<void> {
+  try {
+    await connection.query(`SELECT RELEASE_LOCK(${LOCK_NAME_SQL})`);
+    connection.release();
+  } catch (error) {
+    console.error('Błąd zwalniania blokady importu MDB:', error);
+    // Zamknięcie połączenia zwalnia blokadę po stronie MySQL
+    connection.destroy();
+  }
+}
+
+// Wiersz "failed" zapisujemy poza transakcją (po rollbacku), inaczej rollback by go skasował
+async function recordFailedImport(record: MdbImportRecord): Promise<void> {
+  try {
+    await insertImport(record);
+  } catch (error) {
+    // Nie przykrywamy pierwotnego błędu (np. gdy baza jest niedostępna)
+    console.error('Nie udało się zapisać nieudanego importu w mdb_imports:', error);
+  }
+}
+
+// Backup po udanym imporcie — jego błąd nie cofa importu (dane są już w bazie)
+async function backupImport(
+  dbDirectory: string,
+  extractionId: string,
+  importId: number,
+): Promise<string | null> {
+  let backupDirectory: string;
+  try {
+    backupDirectory = await backupExtraction(dbDirectory, extractionId);
+  } catch (error) {
+    console.error('Błąd backupu eksportu MDB:', error);
+    return null;
+  }
+
+  try {
+    await setBackupDirectory(importId, backupDirectory);
+  } catch (error) {
+    console.error('Nie udało się zapisać ścieżki backupu w mdb_imports:', error);
+  }
+  return backupDirectory;
+}
+
+// Walidacja i zapis jednego eksportu; wywoływane wyłącznie przy trzymanej blokadzie
+async function importUnderLock(
+  connection: PoolConnection,
+  dbDirectory: string,
+  extractionId: string,
+  { userId, confirmOverwrite }: MdbImportOptions,
+): Promise<MdbImportResult> {
+  // Brak eksportu (404) to nie próba importu — nie trafia do historii
+  const { fileContent, meta } = await readExtractionFiles(dbDirectory, extractionId);
+
+  const record: MdbImportRecord = {
+    extractionId,
+    season: null,
+    seasonDay: null,
+    status: 'failed',
+    importedBy: userId,
+    teamsCount: null,
+    gamesCount: null,
+    sourceFilename: meta.sourceFile,
+    csvExported: meta.csvExported === true,
+    errorMessage: null,
+  };
+
+  let result: Omit<MdbImportResult, 'backupDirectory'>;
+  let importId: number;
+  try {
+    const data = parseExtraction(fileContent);
+    const seasonInfo = readSeasonInfo(data);
+    record.season = seasonInfo.season;
+    record.seasonDay = seasonInfo.seasonDay;
+
+    // Cały JSON walidujemy przed rozpoczęciem transakcji
+    const { rows: teamRows, teamIdByName } = buildTeamRows(data.Team, seasonInfo.season);
+    const { leagueRows: scheduleRows, exhibitionRows: exhibitionScheduleRows } = buildScheduleRows(
+      data.Schedule,
+      seasonInfo.season,
+      teamIdByName,
+    );
+
+    // Sprawdzane pod blokadą: nikt nie zaimportuje nic między tym odczytem a zapisem
+    const lastImport = await findLastSuccessfulImport(connection);
+    if (
+      !confirmOverwrite &&
+      lastImport !== null &&
+      requiresOverwriteConfirmation(seasonInfo, lastImport)
+    ) {
+      throw new MdbImportConfirmationRequiredError(seasonInfo, lastImport);
+    }
+
+    // Dane i wiersz "success" w jednej transakcji — historia nie może się rozjechać z bazą
+    await connection.beginTransaction();
+    try {
+      await upsertRows(connection, 'mdb_teams', ['season', 'team_id'], TEAM_COLUMNS, teamRows);
+      await upsertRows(
+        connection,
+        'mdb_schedule',
+        ['season', 'Day', 'home_team_id', 'away_team_id'],
+        SCHEDULE_COLUMNS,
+        scheduleRows,
+      );
+      // Schedule jest pełnym snapshotem sezonu: usuń wystawowe mecze, których nie ma
+      // w tym eksporcie (np. przy imporcie stanu sprzed All-Star Weekend).
+      await connection.execute('DELETE FROM mdb_exhibition_schedule WHERE season = ?', [
+        seasonInfo.season,
+      ]);
+      await upsertRows(
+        connection,
+        'mdb_exhibition_schedule',
+        ['season', 'Day', 'event_type', 'home_name', 'away_name'],
+        SCHEDULE_COLUMNS,
+        exhibitionScheduleRows,
+      );
+      importId = await insertImport(
+        {
+          ...record,
+          status: 'success',
+          teamsCount: teamRows.length,
+          gamesCount: scheduleRows.length,
+        },
+        connection,
+      );
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    }
+
+    result = {
+      ...seasonInfo,
+      lastPlayedDay: findLastPlayedDay(data.Schedule),
+      teams: teamRows.length,
+      games: scheduleRows.length,
+      exhibitionGames: exhibitionScheduleRows.length,
+    };
+  } catch (error) {
+    // Prośba o potwierdzenie to nie nieudany import — nic jeszcze nie próbowaliśmy zapisać
+    if (!(error instanceof MdbImportConfirmationRequiredError)) {
+      const errorMessage = error instanceof Error ? error.message : 'Nieznany błąd importu.';
+      await recordFailedImport({ ...record, errorMessage });
+    }
+    throw error;
+  }
+
+  const backupDirectory = await backupImport(dbDirectory, extractionId, importId);
+  return { ...result, backupDirectory };
 }
 
 /**
- * Importuje z wcześniejszego eksportu MDB tabele Team (→ mdb_teams) i Schedule (→ mdb_schedule).
+ * Importuje z eksportu MDB Team (→ mdb_teams) i Schedule (mecze ligowe → mdb_schedule,
+ * All-Star → mdb_exhibition_schedule), zapisuje wynik w mdb_imports i robi backup eksportu.
  * Upsert po kluczach naturalnych — ponowny import aktualizuje wiersze, nie tworzy duplikatów.
- * Obie tabele w jednej transakcji: albo zapisze się wszystko, albo nic.
- * Cały JSON jest walidowany przed otwarciem połączenia z bazą.
+ * Jednocześnie może trwać tylko jeden import (GET_LOCK).
  * @param dbDirectory Katalog DB_DIR (eksporty są w podkatalogu extracted/)
  * @param extractionId UUID zwrócony przez POST /mdb/extract
  */
 export async function importMdb(
   dbDirectory: string,
   extractionId: string,
+  options: MdbImportOptions,
 ): Promise<MdbImportResult> {
-  const { season, data } = await readExtraction(dbDirectory, extractionId);
-  const { rows: teamRows, teamIdByName } = buildTeamRows(data.Team, season);
-  const scheduleRows = buildScheduleRows(data.Schedule, season, teamIdByName);
-
-  // Transakcja, bo to dwa osobne zapytania — błąd w Schedule cofa też zmiany w Team
+  // Blokada należy do połączenia, dlatego blokada i transakcja używają tego samego
   const connection = await pool.getConnection();
+  let locked = false;
   try {
-    await connection.beginTransaction();
-    await upsertRows(connection, 'mdb_teams', ['season', 'team_id'], TEAM_COLUMNS, teamRows);
-    await upsertRows(
-      connection,
-      'mdb_schedule',
-      ['season', 'Day', 'home_team_id', 'away_team_id'],
-      SCHEDULE_COLUMNS,
-      scheduleRows,
-    );
-    await connection.commit();
-  } catch (error) {
-    await connection.rollback();
-    throw error;
+    locked = await tryAcquireImportLock(connection);
+    if (!locked) {
+      throw new MdbImportInProgressError('Trwa już inny import. Spróbuj za chwilę.');
+    }
+    return await importUnderLock(connection, dbDirectory, extractionId, options);
   } finally {
-    connection.release();
+    if (locked) {
+      await releaseImportLock(connection);
+    } else {
+      connection.release();
+    }
   }
-
-  return { season, teams: teamRows.length, games: scheduleRows.length };
 }

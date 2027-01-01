@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import MDBReader, { type Value } from 'mdb-reader';
+import { readSeasonInfo, type MdbSeasonInfo } from './mdbData';
 
 export class MdbSourceNotFoundError extends Error {}
 
@@ -11,12 +12,14 @@ export const EXTRACTION_JSON_FILENAME = 'simbasket.json';
 const META_FILENAME = 'meta.json';
 const BACKEND_ROOT = path.resolve(__dirname, '../..');
 
-interface ExtractionMeta {
+export interface ExtractionMeta {
   sourceFile: string;
   createdAt: string;
+  // Opcjonalne — eksporty sprzed historii importów nie mają tego pola
+  csvExported?: boolean;
 }
 
-export interface MdbExtractionResult {
+export interface MdbExtractionResult extends MdbSeasonInfo {
   sourceFile: string;
   extractionId: string;
   outputDirectory: string;
@@ -147,12 +150,20 @@ export async function extractMdb(
       throw new Error('Eksport MDB nie zawiera tabel użytkownika.');
     }
 
+    // Sezon i dzień do podglądu przed importem — z tego samego obiektu, który zapisujemy do JSON.
+    // Zły SeasonInfo przerywa eksport od razu, a nie dopiero przy imporcie
+    const seasonInfo = readSeasonInfo(exportedData);
+
     await fs.writeFile(
       path.join(temporaryDirectory, EXTRACTION_JSON_FILENAME),
       JSON.stringify(exportedData, null, 2),
       'utf8',
     );
-    const meta: ExtractionMeta = { sourceFile: filename, createdAt: new Date().toISOString() };
+    const meta: ExtractionMeta = {
+      sourceFile: filename,
+      createdAt: new Date().toISOString(),
+      csvExported: includeCsv,
+    };
     await fs.writeFile(
       path.join(temporaryDirectory, META_FILENAME),
       JSON.stringify(meta, null, 2),
@@ -166,6 +177,7 @@ export async function extractMdb(
       outputDirectory: path.relative(BACKEND_ROOT, finalDirectory),
       csvExported: includeCsv,
       tables,
+      ...seasonInfo,
     };
   } catch (error) {
     // Sprzątamy niedokończony eksport i przekazujemy oryginalny błąd dalej
@@ -173,6 +185,15 @@ export async function extractMdb(
     await fs.rm(temporaryDirectory, { recursive: true, force: true });
     throw error;
   }
+}
+
+// extractionId musi być wcześniej zwalidowany jako UUID (bezpieczny w ścieżce)
+export async function readExtractionMeta(
+  dbDirectory: string,
+  extractionId: string,
+): Promise<ExtractionMeta> {
+  const metaPath = path.join(dbDirectory, 'extracted', extractionId, META_FILENAME);
+  return JSON.parse(await fs.readFile(metaPath, 'utf8'));
 }
 
 // 2026-11-04_22-15-30 (czas lokalny serwera) — bez ":", bo Windows nie pozwala go użyć w nazwie
@@ -193,9 +214,7 @@ function formatTimestamp(date: Date): string {
 export async function backupExtraction(dbDirectory: string, extractionId: string): Promise<string> {
   // extractionId zwalidowany w route jako UUID — bezpieczny w ścieżce
   const extractionDirectory = path.join(dbDirectory, 'extracted', extractionId);
-  const meta: ExtractionMeta = JSON.parse(
-    await fs.readFile(path.join(extractionDirectory, META_FILENAME), 'utf8'),
-  );
+  const meta = await readExtractionMeta(dbDirectory, extractionId);
 
   const backupRoot = path.join(dbDirectory, 'extracted', 'backup');
   const backupDirectory = path.join(backupRoot, `${formatTimestamp(new Date())}_${extractionId}`);
