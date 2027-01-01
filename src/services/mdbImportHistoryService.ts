@@ -2,6 +2,7 @@ import type { ResultSetHeader, RowDataPacket } from 'mysql2';
 import type { PoolConnection } from 'mysql2/promise';
 import pool from '../config/db';
 import type { MdbSeasonInfo } from './mdbData';
+import { compareMdbStates } from './mdbStateOrder';
 
 // Pula albo pojedyncze połączenie — import przekazuje swoje połączenie, żeby zapis historii
 // trafił do tej samej transakcji co dane
@@ -37,13 +38,8 @@ export function requiresOverwriteConfirmation(
   file: MdbSeasonInfo,
   lastImport: MdbSeasonInfo | null,
 ): boolean {
-  if (lastImport === null) {
-    return false;
-  }
-  if (file.season !== lastImport.season) {
-    return file.season < lastImport.season;
-  }
-  return file.seasonDay <= lastImport.seasonDay;
+  // Kolejność dni w sezonie nie jest liczbowa — patrz mdbStateOrder.ts
+  return lastImport !== null && compareMdbStates(file, lastImport) <= 0;
 }
 
 export async function findLastSuccessfulImport(
