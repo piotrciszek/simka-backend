@@ -5,13 +5,15 @@ import { extractMdb, MdbSourceNotFoundError } from '../services/mdbExtractionSer
 import { MdbInvalidDataError } from '../services/mdbData';
 import {
   findLastSuccessfulImport,
+  getCurrentImport,
+  getImportDetails,
   requiresOverwriteConfirmation,
 } from '../services/mdbImportHistoryService';
 import {
-  importMdb,
   MdbExtractionNotFoundError,
   MdbImportConfirmationRequiredError,
   MdbImportInProgressError,
+  startMdbImport,
 } from '../services/mdbImportService';
 
 const router = Router();
@@ -129,7 +131,7 @@ router.post(
  * @swagger
  * /mdb/import:
  *   post:
- *     summary: Importuje Team oraz mecze ligowe i All-Star z eksportu MDB
+ *     summary: Uruchamia w tle import Team oraz meczów ligowych i All-Star z eksportu MDB
  *     tags: [MDB]
  *     requestBody:
  *       required: true
@@ -148,18 +150,17 @@ router.post(
  *                 default: false
  *                 description: Potwierdzenie importu pliku, który nie jest nowszy niż ostatni
  *     responses:
- *       200:
+ *       202:
  *         description: >
- *           Dane Team, Schedule i mecze All-Star zostały zaimportowane. Zwraca season,
- *           seasonDay, lastPlayedDay (albo null), teams, games (ligowe), exhibitionGames
- *           (pokazowe) i backupDirectory (albo null)
+ *           Plik przeszedł walidację, import trwa w tle. Zwraca importId, extractionId,
+ *           season i seasonDay. Wynik: GET /mdb/imports/{id}
  *       400:
  *         description: Nieprawidłowy extractionId lub confirmOverwrite
  *       404:
  *         description: Nie znaleziono eksportu MDB
  *       409:
  *         description: >
- *           MDB_IMPORT_IN_PROGRESS (trwa inny import) albo
+ *           MDB_IMPORT_IN_PROGRESS (trwa inny import; importId albo null) albo
  *           MDB_IMPORT_CONFIRMATION_REQUIRED (plik nie jest nowszy niż ostatni import)
  *       422:
  *         description: Błędne dane w pliku (MDB_INVALID_DATA)
@@ -183,25 +184,24 @@ router.post(
     }
 
     try {
-      const result = await importMdb(DB_DIR, extractionId, {
+      const started = await startMdbImport(DB_DIR, extractionId, {
         userId: req.user?.id ?? null,
         confirmOverwrite: confirmOverwrite === true,
       });
 
-      // Dane są już w bazie, więc nieudany backup to ostrzeżenie przy 200, a nie 500
-      const backupWarning = result.backupDirectory
-        ? ''
-        : ' Uwaga: nie udało się zrobić backupu eksportu.';
-      res.json({
-        message:
-          `Zaimportowano lub zaktualizowano ${result.teams} drużyn, ${result.games} meczów ligowych ` +
-          `i ${result.exhibitionGames} meczów pokazowych dla sezonu ${result.season}, dzień ${result.seasonDay}.${backupWarning}`,
-        ...result,
+      // 202: przyjęte do realizacji. Wynik klient sprawdza pod /mdb/imports/:id
+      res.status(202).json({
+        message: `Import sezonu ${started.season}, dzień ${started.seasonDay} trwa w tle.`,
+        ...started,
       });
     } catch (error) {
       // 409 to oczekiwane odpowiedzi, nie awarie — nie zaśmiecamy nimi logów błędów
       if (error instanceof MdbImportInProgressError) {
-        res.status(409).json({ code: 'MDB_IMPORT_IN_PROGRESS', message: error.message });
+        res.status(409).json({
+          code: 'MDB_IMPORT_IN_PROGRESS',
+          message: error.message,
+          importId: error.importId,
+        });
         return;
       }
       if (error instanceof MdbImportConfirmationRequiredError) {
@@ -221,6 +221,79 @@ router.post(
         return;
       }
       res.status(error instanceof MdbExtractionNotFoundError ? 404 : 500).json({ message });
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /mdb/imports/current:
+ *   get:
+ *     summary: Trwający albo przerwany import MDB
+ *     tags: [MDB]
+ *     responses:
+ *       200:
+ *         description: >
+ *           { import } - najnowszy import, gdy ma status running lub interrupted,
+ *           w przeciwnym razie null. Pola jak w GET /mdb/imports/{id}
+ */
+// Musi być przed /imports/:id, inaczej "current" zostałoby potraktowane jako id
+router.get(
+  '/imports/current',
+  requireRole('admin', 'komisz'),
+  async (_req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      res.json({ import: await getCurrentImport() });
+    } catch (error) {
+      console.error('Błąd odczytu bieżącego importu MDB:', error);
+      res.status(500).json({ message: 'Nie udało się odczytać stanu importu.' });
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /mdb/imports/{id}:
+ *   get:
+ *     summary: Status i postęp importu MDB
+ *     tags: [MDB]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     responses:
+ *       200:
+ *         description: >
+ *           status (running, success, failed, interrupted), finished, season, seasonDay,
+ *           lastPlayedDay, tables (name, status, rowsWritten, rowsDeleted), warnings,
+ *           errorCode, errorMessage, backupDirectory
+ *       400:
+ *         description: Nieprawidłowe id
+ *       404:
+ *         description: Nie ma importu o tym id
+ */
+router.get(
+  '/imports/:id',
+  requireRole('admin', 'komisz'),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    const importId = Number(req.params.id);
+    if (!Number.isSafeInteger(importId) || importId <= 0) {
+      res.status(400).json({ message: 'Podaj poprawne id importu.' });
+      return;
+    }
+
+    try {
+      const details = await getImportDetails(importId);
+      if (!details) {
+        res.status(404).json({ message: `Nie znaleziono importu o id ${importId}.` });
+        return;
+      }
+      res.json(details);
+    } catch (error) {
+      console.error('Błąd odczytu statusu importu MDB:', error);
+      res.status(500).json({ message: 'Nie udało się odczytać stanu importu.' });
     }
   },
 );

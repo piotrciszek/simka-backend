@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import type { RowDataPacket } from 'mysql2';
+import type { ResultSetHeader } from 'mysql2';
 import type { PoolConnection } from 'mysql2/promise';
 import pool from '../config/db';
 import {
@@ -16,13 +16,22 @@ import {
   readExtractionMeta,
   type ExtractionMeta,
 } from './mdbExtractionService';
+import { devImportDelay } from './mdbDevDelay';
 import {
+  createRunningImport,
   findLastSuccessfulImport,
+  findRunningImportId,
+  finishImport,
   insertImport,
+  markImportFailed,
+  markImportSuccess,
+  markOrphanedImports,
+  reportTableProgress,
   requiresOverwriteConfirmation,
-  setBackupDirectory,
   type MdbImportRecord,
 } from './mdbImportHistoryService';
+import { releaseImportLock, tryAcquireImportLock } from './mdbImportLock';
+import type { MdbImportErrorCode } from '../types/mdbImport';
 
 // Whitelisty kolumn z MDB, które importujemy (Team → mdb_teams, Schedule → tabele terminarzy).
 // Nazwy kolumn wstawiamy do SQL przez interpolację (placeholdery `?` działają tylko dla wartości),
@@ -184,18 +193,29 @@ interface MdbImportOptions {
   confirmOverwrite: boolean;
 }
 
-export interface MdbImportResult extends MdbSeasonInfo {
-  // Dzień ostatniego rozegranego meczu (null, gdy żaden) — to nie to samo co seasonDay
-  lastPlayedDay: number | null;
-  teams: number;
-  games: number;
-  exhibitionGames: number;
-  backupDirectory: string | null;
+export interface MdbImportStarted extends MdbSeasonInfo {
+  importId: number;
+  extractionId: string;
+}
+
+// Dane przygotowane i zwalidowane przed odpowiedzią 202, zapisywane już w tle
+interface ImportJob {
+  importId: number;
+  dbDirectory: string;
+  extractionId: string;
+  teamRows: SqlValue[][];
+  leagueRows: SqlValue[][];
+  exhibitionRows: SqlValue[][];
 }
 
 export class MdbExtractionNotFoundError extends Error {}
 
-export class MdbImportInProgressError extends Error {}
+export class MdbImportInProgressError extends Error {
+  // null: inny import trzyma blokadę, ale jeszcze waliduje plik i nie ma wiersza
+  constructor(readonly importId: number | null) {
+    super('Trwa już inny import. Spróbuj za chwilę.');
+  }
+}
 
 export class MdbImportConfirmationRequiredError extends Error {
   constructor(
@@ -208,10 +228,6 @@ export class MdbImportConfirmationRequiredError extends Error {
     );
   }
 }
-
-// Blokady GET_LOCK są wspólne dla całego serwera MySQL (na hostingu współdzielonym także dla
-// obcych baz), dlatego w nazwie jest nazwa naszej bazy. Nazwa może mieć najwyżej 64 znaki
-const LOCK_NAME_SQL = "LEFT(CONCAT('mdb_import.', DATABASE()), 64)";
 
 // Kody MySQL oznaczające "wartość z pliku nie pasuje do kolumny": NULL w NOT NULL,
 // poza zakresem, obcięta, zły format, za długa. Pozostałe błędy to awaria bazy (500)
@@ -417,65 +433,134 @@ async function upsertRows(
   }
 }
 
-async function tryAcquireImportLock(connection: PoolConnection): Promise<boolean> {
-  // Timeout 0 — nie czekamy w kolejce, od razu odpowiadamy 409
-  const [rows] = await connection.query<RowDataPacket[]>(
-    `SELECT GET_LOCK(${LOCK_NAME_SQL}, 0) AS acquired`,
-  );
-  return Number(rows[0]?.acquired) === 1;
-}
-
-// Pula nie zamyka połączeń, więc blokada nie zniknęłaby sama po release()
-async function releaseImportLock(connection: PoolConnection): Promise<void> {
-  try {
-    await connection.query(`SELECT RELEASE_LOCK(${LOCK_NAME_SQL})`);
-    connection.release();
-  } catch (error) {
-    console.error('Błąd zwalniania blokady importu MDB:', error);
-    // Zamknięcie połączenia zwalnia blokadę po stronie MySQL
-    connection.destroy();
-  }
-}
-
-// Wiersz "failed" zapisujemy poza transakcją (po rollbacku), inaczej rollback by go skasował
+// Wiersz "failed" dla błędu sprzed 202. Nie przykrywa pierwotnego błędu
 async function recordFailedImport(record: MdbImportRecord): Promise<void> {
   try {
     await insertImport(record);
   } catch (error) {
-    // Nie przykrywamy pierwotnego błędu (np. gdy baza jest niedostępna)
+    // np. gdy baza jest niedostępna
     console.error('Nie udało się zapisać nieudanego importu w mdb_imports:', error);
   }
 }
 
+function describeError(error: unknown): { errorCode: MdbImportErrorCode; errorMessage: string } {
+  return {
+    errorCode: error instanceof MdbInvalidDataError ? 'MDB_INVALID_DATA' : 'MDB_IMPORT_FAILED',
+    errorMessage: error instanceof Error ? error.message : 'Nieznany błąd importu.',
+  };
+}
+
+// Zapis danych w jednej transakcji — razem ze statusem "success", więc historia nie może
+// się rozjechać z bazą
+async function writeData(connection: PoolConnection, job: ImportJob): Promise<void> {
+  const { importId, teamRows, leagueRows, exhibitionRows } = job;
+  // Sezon jest pierwszą wartością każdego wiersza, a Team ma ich co najmniej jeden
+  const season = teamRows[0][0];
+
+  await reportTableProgress(importId, 'mdb_teams', 'writing');
+  await upsertRows(connection, 'mdb_teams', ['season', 'team_id'], TEAM_COLUMNS, teamRows);
+  await reportTableProgress(importId, 'mdb_teams', 'done', teamRows.length);
+
+  await devImportDelay();
+
+  await reportTableProgress(importId, 'mdb_schedule', 'writing');
+  await upsertRows(
+    connection,
+    'mdb_schedule',
+    ['season', 'Day', 'home_team_id', 'away_team_id'],
+    SCHEDULE_COLUMNS,
+    leagueRows,
+  );
+  await reportTableProgress(importId, 'mdb_schedule', 'done', leagueRows.length);
+
+  await reportTableProgress(importId, 'mdb_exhibition_schedule', 'writing');
+  // Schedule jest pełnym snapshotem sezonu: usuń wystawowe mecze, których nie ma
+  // w tym eksporcie (np. przy imporcie stanu sprzed All-Star Weekend).
+  const [deleted] = await connection.execute<ResultSetHeader>(
+    'DELETE FROM mdb_exhibition_schedule WHERE season = ?',
+    [season],
+  );
+  await upsertRows(
+    connection,
+    'mdb_exhibition_schedule',
+    ['season', 'Day', 'event_type', 'home_name', 'away_name'],
+    SCHEDULE_COLUMNS,
+    exhibitionRows,
+  );
+  await reportTableProgress(
+    importId,
+    'mdb_exhibition_schedule',
+    'done',
+    exhibitionRows.length,
+    deleted.affectedRows,
+  );
+}
+
 // Backup po udanym imporcie — jego błąd nie cofa importu (dane są już w bazie)
-async function backupImport(
-  dbDirectory: string,
-  extractionId: string,
-  importId: number,
-): Promise<string | null> {
-  let backupDirectory: string;
+async function backupAndFinish({ importId, dbDirectory, extractionId }: ImportJob): Promise<void> {
+  let backupDirectory: string | null = null;
+  const warnings: string[] = [];
   try {
     backupDirectory = await backupExtraction(dbDirectory, extractionId);
   } catch (error) {
     console.error('Błąd backupu eksportu MDB:', error);
-    return null;
+    warnings.push('Nie udało się zrobić kopii zapasowej eksportu.');
   }
 
   try {
-    await setBackupDirectory(importId, backupDirectory);
+    await finishImport(importId, backupDirectory, warnings);
   } catch (error) {
-    console.error('Nie udało się zapisać ścieżki backupu w mdb_imports:', error);
+    console.error('Nie udało się zapisać zakończenia importu w mdb_imports:', error);
   }
-  return backupDirectory;
 }
 
-// Walidacja i zapis jednego eksportu; wywoływane wyłącznie przy trzymanej blokadzie
-async function importUnderLock(
+// Praca po odpowiedzi 202. Przejmuje połączenie z blokadą i sama je zwalnia.
+// Nie rzuca błędów: nikt już na nią nie czeka, więc wynik trafia do mdb_imports
+async function runImport(connection: PoolConnection, job: ImportJob): Promise<void> {
+  let connectionBroken = false;
+  try {
+    try {
+      await connection.beginTransaction();
+      await writeData(connection, job);
+      await markImportSuccess(connection, job.importId, job.teamRows.length, job.leagueRows.length);
+      await connection.commit();
+    } catch (error) {
+      console.error(`Błąd importu MDB (id ${job.importId}):`, error);
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error('Nie udało się wycofać transakcji importu:', rollbackError);
+        // Zamknięcie połączenia wycofuje transakcję i zwalnia blokadę
+        connectionBroken = true;
+        connection.destroy();
+      }
+      const { errorCode, errorMessage } = describeError(error);
+      // Przez pulę, bo połączenie z blokadą mogło właśnie paść. Gdy i to się nie uda,
+      // wiersz zostanie "running" i przy najbliższym odczycie stanie się "interrupted"
+      await markImportFailed(job.importId, errorCode, errorMessage);
+      return;
+    }
+
+    await backupAndFinish(job);
+  } catch (error) {
+    console.error(`Nie udało się zakończyć importu MDB (id ${job.importId}):`, error);
+  } finally {
+    if (!connectionBroken) {
+      await releaseImportLock(connection);
+    }
+  }
+}
+
+// Wszystko, co może skończyć się 404, 409 albo 422; wywoływane przy trzymanej blokadzie
+async function prepareImport(
   connection: PoolConnection,
   dbDirectory: string,
   extractionId: string,
   { userId, confirmOverwrite }: MdbImportOptions,
-): Promise<MdbImportResult> {
+): Promise<{ job: ImportJob; seasonInfo: MdbSeasonInfo }> {
+  // Trzymamy blokadę, więc żaden inny "running" nie może naprawdę trwać
+  await markOrphanedImports(connection);
+
   // Brak eksportu (404) to nie próba importu — nie trafia do historii
   const { fileContent, meta } = await readExtractionFiles(dbDirectory, extractionId);
 
@@ -483,17 +568,15 @@ async function importUnderLock(
     extractionId,
     season: null,
     seasonDay: null,
-    status: 'failed',
+    lastPlayedDay: null,
+    status: 'running',
     importedBy: userId,
-    teamsCount: null,
-    gamesCount: null,
     sourceFilename: meta.sourceFile,
     csvExported: meta.csvExported === true,
+    errorCode: null,
     errorMessage: null,
   };
 
-  let result: Omit<MdbImportResult, 'backupDirectory'>;
-  let importId: number;
   try {
     const data = parseExtraction(fileContent);
     const seasonInfo = readSeasonInfo(data);
@@ -502,11 +585,12 @@ async function importUnderLock(
 
     // Cały JSON walidujemy przed rozpoczęciem transakcji
     const { rows: teamRows, teamIdByName } = buildTeamRows(data.Team, seasonInfo.season);
-    const { leagueRows: scheduleRows, exhibitionRows: exhibitionScheduleRows } = buildScheduleRows(
+    const { leagueRows, exhibitionRows } = buildScheduleRows(
       data.Schedule,
       seasonInfo.season,
       teamIdByName,
     );
+    record.lastPlayedDay = findLastPlayedDay(data.Schedule);
 
     // Sprawdzane pod blokadą: nikt nie zaimportuje nic między tym odczytem a zapisem
     const lastImport = await findLastSuccessfulImport(connection);
@@ -518,91 +602,66 @@ async function importUnderLock(
       throw new MdbImportConfirmationRequiredError(seasonInfo, lastImport);
     }
 
-    // Dane i wiersz "success" w jednej transakcji — historia nie może się rozjechać z bazą
-    await connection.beginTransaction();
-    try {
-      await upsertRows(connection, 'mdb_teams', ['season', 'team_id'], TEAM_COLUMNS, teamRows);
-      await upsertRows(
-        connection,
-        'mdb_schedule',
-        ['season', 'Day', 'home_team_id', 'away_team_id'],
-        SCHEDULE_COLUMNS,
-        scheduleRows,
-      );
-      // Schedule jest pełnym snapshotem sezonu: usuń wystawowe mecze, których nie ma
-      // w tym eksporcie (np. przy imporcie stanu sprzed All-Star Weekend).
-      await connection.execute('DELETE FROM mdb_exhibition_schedule WHERE season = ?', [
-        seasonInfo.season,
-      ]);
-      await upsertRows(
-        connection,
-        'mdb_exhibition_schedule',
-        ['season', 'Day', 'event_type', 'home_name', 'away_name'],
-        SCHEDULE_COLUMNS,
-        exhibitionScheduleRows,
-      );
-      importId = await insertImport(
-        {
-          ...record,
-          status: 'success',
-          teamsCount: teamRows.length,
-          gamesCount: scheduleRows.length,
-        },
-        connection,
-      );
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    }
-
-    result = {
-      ...seasonInfo,
-      lastPlayedDay: findLastPlayedDay(data.Schedule),
-      teams: teamRows.length,
-      games: scheduleRows.length,
-      exhibitionGames: exhibitionScheduleRows.length,
+    const importId = await createRunningImport(connection, record);
+    return {
+      job: { importId, dbDirectory, extractionId, teamRows, leagueRows, exhibitionRows },
+      seasonInfo,
     };
   } catch (error) {
     // Prośba o potwierdzenie to nie nieudany import — nic jeszcze nie próbowaliśmy zapisać
     if (!(error instanceof MdbImportConfirmationRequiredError)) {
-      const errorMessage = error instanceof Error ? error.message : 'Nieznany błąd importu.';
-      await recordFailedImport({ ...record, errorMessage });
+      await recordFailedImport({ ...record, status: 'failed', ...describeError(error) });
     }
     throw error;
   }
-
-  const backupDirectory = await backupImport(dbDirectory, extractionId, importId);
-  return { ...result, backupDirectory };
 }
 
 /**
- * Importuje z eksportu MDB Team (→ mdb_teams) i Schedule (mecze ligowe → mdb_schedule,
- * All-Star → mdb_exhibition_schedule), zapisuje wynik w mdb_imports i robi backup eksportu.
- * Upsert po kluczach naturalnych — ponowny import aktualizuje wiersze, nie tworzy duplikatów.
+ * Sprawdza eksport MDB i uruchamia w tle import Team (→ mdb_teams) i Schedule (mecze ligowe →
+ * mdb_schedule, All-Star → mdb_exhibition_schedule). Postęp i wynik są w mdb_imports
+ * i mdb_import_tables. Upsert po kluczach naturalnych — ponowny import nie tworzy duplikatów.
  * Jednocześnie może trwać tylko jeden import (GET_LOCK).
  * @param dbDirectory Katalog DB_DIR (eksporty są w podkatalogu extracted/)
  * @param extractionId UUID zwrócony przez POST /mdb/extract
  */
-export async function importMdb(
+export async function startMdbImport(
   dbDirectory: string,
   extractionId: string,
   options: MdbImportOptions,
-): Promise<MdbImportResult> {
+): Promise<MdbImportStarted> {
   // Blokada należy do połączenia, dlatego blokada i transakcja używają tego samego
   const connection = await pool.getConnection();
   let locked = false;
+  // true = połączenie przejęła praca w tle i to ona zwolni blokadę
+  let handedOff = false;
   try {
     locked = await tryAcquireImportLock(connection);
     if (!locked) {
-      throw new MdbImportInProgressError('Trwa już inny import. Spróbuj za chwilę.');
+      throw new MdbImportInProgressError(await findRunningImportId());
     }
-    return await importUnderLock(connection, dbDirectory, extractionId, options);
+
+    const { job, seasonInfo } = await prepareImport(
+      connection,
+      dbDirectory,
+      extractionId,
+      options,
+    );
+
+    handedOff = true;
+    // Bez await — odpowiedź ma wyjść od razu. catch to ostatnia siatka na wypadek,
+    // gdyby coś wymknęło się obsłudze błędów w runImport
+    void runImport(connection, job).catch(error =>
+      console.error('Nieobsłużony błąd importu MDB w tle:', error),
+    );
+
+    return { importId: job.importId, extractionId, ...seasonInfo };
   } finally {
-    if (locked) {
-      await releaseImportLock(connection);
-    } else {
-      connection.release();
+    if (!handedOff) {
+      if (locked) {
+        await releaseImportLock(connection);
+      } else {
+        connection.release();
+      }
     }
   }
 }
